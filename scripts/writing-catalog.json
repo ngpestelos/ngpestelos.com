@@ -1,5 +1,12 @@
 [
   {
+    "slug": "the-tools-on-my-bench",
+    "title": "The Tools on My Bench",
+    "date": "2026-12-05",
+    "bucket": "systems",
+    "pin": null
+  },
+  {
     "slug": "when-ai-writes-code-types-become-proof-harness",
     "title": "When AI Writes Code, Types Become the Proof Harness",
     "date": "2026-10-11",
