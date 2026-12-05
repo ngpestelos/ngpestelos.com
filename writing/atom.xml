@@ -4,10 +4,17 @@
   <link rel="self" href="https://ngpestelos.com/writing/atom.xml"/>
   <link href="https://ngpestelos.com/writing/"/>
   <id>https://ngpestelos.com/writing/</id>
-  <updated>2026-10-11T08:13:40Z</updated>
+  <updated>2026-12-05T01:11:21Z</updated>
   <author>
     <name>Nestor G Pestelos Jr</name>
   </author>
+  <entry>
+    <id>https://ngpestelos.com/writing/the-tools-on-my-bench/</id>
+    <title>The Tools on My Bench</title>
+    <summary>A coding agent is one of the tools on my bench. It can help me shape code, but I also need a place to work, a way to hold the work steady, and a way to check the result.</summary>
+    <updated>2026-12-05T00:00:00+08:00</updated>
+    <link href="https://ngpestelos.com/writing/the-tools-on-my-bench/"/>
+  </entry>
   <entry>
     <id>https://ngpestelos.com/writing/when-ai-writes-code-types-become-proof-harness/</id>
     <title>When AI Writes Code, Types Become the Proof Harness</title>
