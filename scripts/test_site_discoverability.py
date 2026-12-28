@@ -663,6 +663,422 @@ class ReferenceSeoTests(unittest.TestCase):
             self.assertIn('id="first-principles"', entry_html)
 
 
+# Grandfathered legacy baselines pinned at 9a255a89ba (no regrowth; stale entries fail).
+LEGACY_KATEX_DOLLAR_LIVE = {
+    "agents": 1,
+    "artificial-intelligence": 1,
+    "autoregressive": 1,
+    "context-engineering": 1,
+    "deep-neural-networks": 1,
+    "llm-inference": 1,
+    "machine-learning": 1,
+    "natural-language-processing": 1,
+    "ooda-loop": 1,
+    "pomdp": 1,
+    "prompt-engineering": 1,
+    "transformer-architecture": 1,
+}
+LEGACY_KATEX_DOLLAR_SNAPSHOTS = {
+    "agents-20260908": 1,
+    "agents-before-pomdp-20260908": 1,
+    "autoregressive-20260909": 1,
+    "large-language-models-20260908": 1,
+    "transformer-architecture-20260911": 1,
+}
+LEGACY_MISSING_FIRST_PRINCIPLES = frozenset({
+    "adversarial-agent-review", "agent-substrate", "ai-agent-observability",
+    "amdahls-law", "andy-matuschak", "artificial-intelligence", "atomic-note",
+    "attention", "big-design-up-front", "bm25", "chiquito", "computer-vision",
+    "consciousness", "context-engineering", "context-window", "continuous-batching",
+    "culture", "dead-internet-theory", "deep-neural-networks", "eastern-han",
+    "embeddings", "epistemology", "evergreen-notes", "exponential-backoff",
+    "exponential-decay", "exponential-growth", "fail-closed", "fine-tuning",
+    "firewall-llm", "first-principles", "foveation", "frontier-models",
+    "gustafsons-law", "hanlons-razor", "how-to-take-smart-notes",
+    "intermediate-packets", "kitbashing", "leiningen-and-the-ants",
+    "linking-your-thinking", "llm-evaluations", "llm-gateway", "llm-inference",
+    "llm-mutation-testing", "lupang-hinirang", "machine-learning", "map-of-content",
+    "marginal-price", "memex", "model-router", "model-transfer",
+    "natural-language-processing", "neural-networks", "nick-milo", "niklas-luhmann",
+    "ooda-loop", "perception", "personal-knowledge-management",
+    "plan-approve-execute", "pre-training", "prompt", "prompt-caching",
+    "prompt-engineering", "prompt-injection", "prosody", "recursion",
+    "reinforcement-learning", "retrieval-augmented-generation", "reward-hacking",
+    "romance-of-the-three-kingdoms", "rule-britannia", "semantic-caching",
+    "shisa-kanko", "silence-as-communication", "softmax", "sonke-ahrens",
+    "steelmanning", "subvocalization", "supervised-learning", "sycophancy",
+    "theory-of-constraints", "tiago-forte", "time-to-first-token",
+    "toctou-race-condition", "tokens", "unsupervised-learning", "url-urn-uri",
+    "vannevar-bush", "vector", "vector-search", "x402", "zettelkasten",
+    "zhuge-liang",
+})
+LEGACY_MISSING_BACK_TO_TOP = frozenset({
+    "polygon-perimeter",
+    "triangle-inequality-theorem",
+    "triangle-perimeter",
+})
+LEGACY_EMDASH_COUNTS = {
+    "adversarial-agent-review": 7,
+    "artificial-intelligence": 4,
+    "context-engineering": 5,
+    "deep-neural-networks": 5,
+    "epistemology": 8,
+    "exponential-backoff": 15,
+    "exponential-decay": 2,
+    "exponential-growth": 3,
+    "frontier-models": 6,
+    "natural-language-processing": 4,
+    "nick-milo": 1,
+    "ooda-loop": 5,
+    "prompt-engineering": 8,
+    "retrieval-augmented-generation": 9,
+    "silence-as-communication": 8,
+    "softmax": 6,
+    "steelmanning": 1,
+    "sycophancy": 3,
+    "tiago-forte": 6,
+    "toctou-race-condition": 13,
+    "url-urn-uri": 10,
+    "zettelkasten": 1,
+}
+
+_KATEX_BASE_DELIMITERS = {
+    (b"$$", b"$$", b"true"),
+    (br"\\(", br"\\)", b"false"),
+    (br"\\[", br"\\]", b"true"),
+}
+_KATEX_DOLLAR_DELIMITER = (b"$", b"$", b"false")
+_KATEX_OBJ_RE = re.compile(
+    rb"\{\s*left:\s*(['\"])(.*?)\1\s*,\s*right:\s*(['\"])(.*?)\3"
+    rb"\s*,\s*display:\s*(true|false)\s*\}",
+    re.S,
+)
+_KATEX_CONFIG_RE = re.compile(
+    rb"delimiters\s*:\s*\[((?:\s*\{[^{}]*\}\s*,?)+)\s*\]"
+)
+_FORMULA_RE = re.compile(rb"(?s)\$\$.*?\$\$|\\\(.*?\\\)|\\\[.*?\\\]")
+_PRIVATE_PATTERNS = ("para.ngpcloud.org", "/Users/", "~/src/")
+_RAW_CALLOUT_RE = re.compile(r"(?:>|&gt;)\s*\[![a-zA-Z]")
+
+
+def _uses_katex_js(raw: bytes) -> bool:
+    return (
+        b"renderMathInElement(" in raw
+        or b"katex.min.js" in raw
+        or b"katex.js" in raw
+        or b"auto-render" in raw
+    )
+
+
+def count_katex_dollar_delimiters(raw: bytes) -> int:
+    if not _uses_katex_js(raw):
+        return 0
+    count = 0
+    for config in _KATEX_CONFIG_RE.findall(raw):
+        for obj in re.findall(rb"\{[^{}]*\}", config):
+            fields = _KATEX_OBJ_RE.fullmatch(obj)
+            if fields and (fields[2], fields[4], fields[5]) == _KATEX_DOLLAR_DELIMITER:
+                count += 1
+    return count
+
+
+def check_katex_bytes(raw: bytes, *, allow_dollar: bool = False) -> list[str]:
+    """Validate binary KaTeX safety: control bytes, formula whitespace, JS delimiters."""
+    errors: list[str] = []
+    if any(b < 32 and b not in (9, 10, 13) for b in raw):
+        errors.append("corrupted control bytes found")
+    text = re.sub(rb"(?is)<(?:script|style)\b.*?</(?:script|style)>", b"", raw)
+    text = re.sub(rb"<[^>]*>", b"", text).replace(b"\r\n", b"\n")
+    for formula in _FORMULA_RE.findall(text):
+        if b"\r" in formula or b"\t" in formula:
+            errors.append("CR/TAB in formula: check macro prefixes")
+            break
+    if _uses_katex_js(raw):
+        calls = raw.count(b"renderMathInElement(")
+        configs = _KATEX_CONFIG_RE.findall(raw)
+        if not calls or len(configs) != calls:
+            errors.append("literal delimiter configuration required")
+        else:
+            allowed = (
+                _KATEX_BASE_DELIMITERS | {_KATEX_DOLLAR_DELIMITER}
+                if allow_dollar
+                else _KATEX_BASE_DELIMITERS
+            )
+            bad = False
+            for config in configs:
+                for obj in re.findall(rb"\{[^{}]*\}", config):
+                    fields = _KATEX_OBJ_RE.fullmatch(obj)
+                    if not fields or (fields[2], fields[4], fields[5]) not in allowed:
+                        bad = True
+                        break
+                if bad:
+                    break
+            if bad:
+                errors.append("invalid JS math delimiters")
+    return errors
+
+
+def allowed_katex_dollar_count(rel_path: str) -> int:
+    m = re.fullmatch(r"reference/([^/]+)/index\.html", rel_path)
+    if not m:
+        return 0
+    slug = m.group(1)
+    if slug in LEGACY_KATEX_DOLLAR_LIVE:
+        return LEGACY_KATEX_DOLLAR_LIVE[slug]
+    if slug in LEGACY_KATEX_DOLLAR_SNAPSHOTS:
+        return LEGACY_KATEX_DOLLAR_SNAPSHOTS[slug]
+    if is_snapshot_slug(slug):
+        base_slug = SNAPSHOT_SLUG.sub("", slug)
+        if base_slug in LEGACY_KATEX_DOLLAR_LIVE:
+            return LEGACY_KATEX_DOLLAR_LIVE[base_slug]
+    return 0
+
+
+def private_path_leaks(html: str) -> list[str]:
+    return [token for token in _PRIVATE_PATTERNS if token in html]
+
+
+class _AllDescriptionsParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.descriptions: list[tuple[str, str]] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]):
+        if tag != "meta":
+            return
+        d = {k.lower(): (v or "") for k, v in attrs}
+        if d.get("name", "").lower() == "description":
+            self.descriptions.append(("description", d.get("content", "")))
+        if d.get("property", "").lower() == "og:description":
+            self.descriptions.append(("og:description", d.get("content", "")))
+
+
+def raw_markdown_leaks(html: str) -> list[str]:
+    errors: list[str] = []
+    stripped = re.sub(
+        r"(?is)<(?:pre|code|script|style)\b.*?</(?:pre|code|script|style)>",
+        "",
+        html,
+    )
+    if _RAW_CALLOUT_RE.search(stripped):
+        errors.append("raw callout marker in body")
+    if "![[" in stripped:
+        errors.append("raw Obsidian embed in body")
+    parser = _AllDescriptionsParser()
+    parser.feed(html)
+    parser.close()
+    for field, value in parser.descriptions:
+        if _RAW_CALLOUT_RE.search(value):
+            errors.append(f"raw callout marker in {field}")
+        if "![[" in value:
+            errors.append(f"raw Obsidian embed in {field}")
+    return errors
+
+
+def broken_toc_anchors(html: str) -> list[str]:
+    ids = set(re.findall(r'\bid="([^"]+)"', html))
+    broken: list[str] = []
+    for m in re.finditer(
+        r'<(nav|div)\b[^>]*class="[^"]*\btoc\b[^"]*"[^>]*>(.*?)</\1>',
+        html,
+        re.S | re.I,
+    ):
+        for anchor in re.findall(r'href="#([^"]+)"', m.group(2)):
+            if anchor not in ids:
+                broken.append(anchor)
+    return broken
+
+
+def count_emdashes_outside_references(html: str) -> int:
+    body = re.sub(r"(?is)<(?:script|style)\b.*?</(?:script|style)>", "", html)
+    before = re.split(r'id="references"', body, maxsplit=1)[0]
+    return len(re.findall(r"—|&mdash;", before, re.I))
+
+
+def has_first_principles_heading(html: str) -> bool:
+    return bool(re.search(r'<h2\b[^>]*\bid="first-principles"', html, re.I))
+
+
+def check_legacy_set_no_regrowth(observed: set[str], legacy: frozenset[str], label: str) -> list[str]:
+    errors: list[str] = []
+    new_bad = sorted(observed - legacy)
+    stale = sorted(legacy - observed)
+    if new_bad:
+        errors.append(f"new {label} violation(s): {', '.join(new_bad)}")
+    if stale:
+        errors.append(f"stale {label} exemption(s): {', '.join(stale)}")
+    return errors
+
+
+def check_legacy_counts_no_regrowth(observed: dict[str, int], legacy: dict[str, int], label: str) -> list[str]:
+    errors: list[str] = []
+    for slug, count in sorted(observed.items()):
+        expected = legacy.get(slug, 0)
+        if count > expected:
+            errors.append(f"{slug}: {label} count grew ({count} > {expected})")
+    for slug, expected in sorted(legacy.items()):
+        actual = observed.get(slug, 0)
+        if actual < expected:
+            errors.append(f"{slug}: stale {label} exemption ({actual} < {expected})")
+    return errors
+
+
+def _site_html_files() -> list[Path]:
+    return sorted(
+        p for p in ROOT.rglob("*.html")
+        if not any(part.startswith(".") for part in p.relative_to(ROOT).parts)
+    )
+
+
+class SiteQualityGuardTests(unittest.TestCase):
+    def test_site_has_no_private_vault_or_local_paths(self):
+        for path in _site_html_files():
+            rel = str(path.relative_to(ROOT))
+            with self.subTest(page=rel):
+                self.assertEqual([], private_path_leaks(path.read_text(encoding="utf-8")))
+
+    def test_site_has_no_raw_markdown_callouts_or_embeds(self):
+        for path in _site_html_files():
+            rel = str(path.relative_to(ROOT))
+            with self.subTest(page=rel):
+                self.assertEqual([], raw_markdown_leaks(path.read_text(encoding="utf-8")))
+
+    def test_site_katex_guards_and_control_bytes(self):
+        observed_live_dollar: dict[str, int] = {}
+        for path in _site_html_files():
+            rel = str(path.relative_to(ROOT))
+            raw = path.read_bytes()
+            allowed_dollar = allowed_katex_dollar_count(rel)
+            dollar_count = count_katex_dollar_delimiters(raw)
+            with self.subTest(page=rel):
+                self.assertEqual(
+                    [],
+                    check_katex_bytes(raw, allow_dollar=allowed_dollar > 0),
+                )
+                self.assertLessEqual(
+                    dollar_count,
+                    allowed_dollar,
+                    f"unexpected/extra $ delimiter config ({dollar_count} > {allowed_dollar})",
+                )
+            m = re.fullmatch(r"reference/([^/]+)/index\.html", rel)
+            if m and not is_snapshot_slug(m.group(1)) and dollar_count:
+                observed_live_dollar[m.group(1)] = dollar_count
+        self.assertEqual(
+            observed_live_dollar,
+            LEGACY_KATEX_DOLLAR_LIVE,
+            "update LEGACY_KATEX_DOLLAR_LIVE when legacy pages remove $ delimiters",
+        )
+
+    def test_reference_toc_anchors_resolve(self):
+        for path in sorted(REF.glob("*/index.html")):
+            rel = str(path.relative_to(ROOT))
+            with self.subTest(page=rel):
+                self.assertEqual([], broken_toc_anchors(path.read_text(encoding="utf-8")))
+
+    def test_reference_entries_first_principles_and_back_to_top_no_regrowth(self):
+        missing_fp: set[str] = set()
+        missing_btt: set[str] = set()
+        for path in sorted(REF.glob("*/index.html")):
+            slug = path.parent.name
+            if is_snapshot_slug(slug):
+                continue
+            html = path.read_text(encoding="utf-8")
+            if not has_first_principles_heading(html):
+                missing_fp.add(slug)
+            if 'id="backToTop"' not in html:
+                missing_btt.add(slug)
+        self.assertEqual([], check_legacy_set_no_regrowth(missing_fp, LEGACY_MISSING_FIRST_PRINCIPLES, 'first-principles'))
+        self.assertEqual([], check_legacy_set_no_regrowth(missing_btt, LEGACY_MISSING_BACK_TO_TOP, 'backToTop'))
+
+    def test_reference_entries_emdash_outside_references_no_regrowth(self):
+        observed: dict[str, int] = {}
+        for path in sorted(REF.glob("*/index.html")):
+            slug = path.parent.name
+            if is_snapshot_slug(slug):
+                continue
+            count = count_emdashes_outside_references(path.read_text(encoding="utf-8"))
+            if count:
+                observed[slug] = count
+        self.assertEqual([], check_legacy_counts_no_regrowth(observed, LEGACY_EMDASH_COUNTS, "em-dash outside #references"))
+
+    def test_guard_helpers_catch_synthetic_defects_and_accept_valid_cases(self):
+        # Privacy
+        for leak in ("https://para.ngpcloud.org/note", "/Users/ngpestelos/src/a", "~/src/b"):
+            self.assertTrue(private_path_leaks(f"<p>{leak}</p>"), leak)
+        self.assertEqual([], private_path_leaks("<p>https://ngpestelos.com/reference/x/</p>"))
+
+        # Callouts & embeds in body vs illustrative code vs meta descriptions
+        self.assertTrue(raw_markdown_leaks("<p>&gt; [!tldr] summary</p>"))
+        self.assertTrue(raw_markdown_leaks("<p>> [!note] summary</p>"))
+        self.assertTrue(raw_markdown_leaks("<p>![[secret.png]]</p>"))
+        self.assertTrue(raw_markdown_leaks('<meta name="description" content="Example &gt; [!tldr].">'))
+        self.assertTrue(raw_markdown_leaks('<meta property="og:description" content="Example ![[img]].">'))
+        self.assertEqual(
+            [],
+            raw_markdown_leaks(
+                '<meta name="description" content="Example.">'
+                "<p>Example <code>&gt; [!tldr]</code> and <code>![[img]]</code>.</p>"
+                "<pre><code>> [!note]\n![[img.png]]</code></pre>"
+            ),
+        )
+
+        # KaTeX CRLF, bare CR, TAB, control bytes, single-escaped delimiter, dollar delimiter, CSS-only
+        def katex_page(delims: bytes, formula: bytes = b"$$x=1$$") -> bytes:
+            return (
+                b'<script src="katex.js"></script><script>'
+                b"renderMathInElement(document.body, {delimiters: ["
+                + delims
+                + b"]});</script><p>"
+                + formula
+                + b"</p>"
+            )
+
+        good_delims = br"{left: '\\(', right: '\\)', display: false}"
+        self.assertEqual([], check_katex_bytes(b"<p>\tOK\r\n</p>" + katex_page(good_delims, b"$$x\r\n=1$$")))
+        self.assertTrue(check_katex_bytes(katex_page(good_delims, b"$$x\r=1$$")))
+        self.assertTrue(check_katex_bytes(katex_page(good_delims, b"$$x\t=1$$")))
+        self.assertTrue(check_katex_bytes(b"<p>\x0c</p>" + katex_page(good_delims)))
+        self.assertTrue(check_katex_bytes(katex_page(br"{left: '\(', right: '\)', display: false}")))
+        dollar_page = katex_page(b"{left: '$', right: '$', display: false}")
+        self.assertTrue(check_katex_bytes(dollar_page, allow_dollar=False))
+        self.assertEqual([], check_katex_bytes(dollar_page, allow_dollar=True))
+        self.assertEqual([], check_katex_bytes(b"<style>.katex-display { overflow-x: auto; }</style>"))
+        # Faithful snapshot of legacy live $ page vs new page
+        self.assertEqual(1, allowed_katex_dollar_count("reference/agents-20261229/index.html"))
+        self.assertEqual(0, allowed_katex_dollar_count("reference/brand-new/index.html"))
+        self.assertEqual(0, allowed_katex_dollar_count("reference/brand-new-20261229/index.html"))
+
+        # TOC anchors for both <nav class="toc"> and <div class="toc">
+        for tag in ("nav", "div"):
+            self.assertEqual(
+                ["missing"],
+                broken_toc_anchors(f'<{tag} class="toc"><a href="#ok">Ok</a><a href="#missing">Bad</a></{tag}><h2 id="ok">Ok</h2>'),
+            )
+            self.assertEqual(
+                [],
+                broken_toc_anchors(f'<{tag} class="toc"><a href="#ok">Ok</a></{tag}><h2 id="ok">Ok</h2>'),
+            )
+
+        # Em-dash outside vs inside #references
+        self.assertEqual(2, count_emdashes_outside_references('<p>A — B &mdash; C</p><section id="references"><p>D — E</p></section>'))
+        self.assertEqual(0, count_emdashes_outside_references('<p>Clean</p><section id="references"><p>D — E</p></section>'))
+
+        # First-principles heading
+        self.assertTrue(has_first_principles_heading('<h2 id="first-principles">1. First Principles</h2>'))
+        self.assertFalse(has_first_principles_heading('<div id="first-principles">Not heading</div>'))
+
+        # Non-regrowth & stale-exemption helpers
+        baseline_counts = {"exempt": 2}
+        self.assertEqual([], check_legacy_counts_no_regrowth({"exempt": 2}, baseline_counts, "em-dash"))
+        self.assertTrue(check_legacy_counts_no_regrowth({"exempt": 3}, baseline_counts, "em-dash"))
+        self.assertTrue(check_legacy_counts_no_regrowth({"exempt": 1}, baseline_counts, "em-dash"))
+        self.assertTrue(check_legacy_counts_no_regrowth({"exempt": 2, "new-page": 1}, baseline_counts, "em-dash"))
+        baseline_set = frozenset({"old-page"})
+        self.assertEqual([], check_legacy_set_no_regrowth({"old-page"}, baseline_set, "backToTop"))
+        self.assertTrue(check_legacy_set_no_regrowth({"old-page", "new-page"}, baseline_set, "backToTop"))
+        self.assertTrue(check_legacy_set_no_regrowth(set(), baseline_set, "backToTop"))
+
+
 if __name__ == "__main__":
     unittest.main()
 
