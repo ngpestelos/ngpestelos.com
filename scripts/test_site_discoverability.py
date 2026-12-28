@@ -754,31 +754,74 @@ _KATEX_OBJ_RE = re.compile(
     re.S,
 )
 _KATEX_CONFIG_RE = re.compile(
-    rb"delimiters\s*:\s*\[((?:\s*\{[^{}]*\}\s*,?)+)\s*\]"
+    rb"(?<![A-Za-z0-9_$])delimiters\s*:\s*\[((?:\s*\{[^{}]*\}\s*,?)+)\s*\]"
+)
+_RENDER_MATH_CALL_RE = re.compile(rb"\brenderMathInElement\s*\(")
+_HTML_TAG_STRIP_RE = re.compile(
+    rb"(?is)<!--.*?-->|<!DOCTYPE[^>]*>|</?[a-zA-Z][a-zA-Z0-9:-]*(?:\s+[^<>]*)?/?>"
 )
 _FORMULA_RE = re.compile(rb"(?s)\$\$.*?\$\$|\\\(.*?\\\)|\\\[.*?\\\]")
 _PRIVATE_PATTERNS = ("para.ngpcloud.org", "/Users/", "~/src/")
 _RAW_CALLOUT_RE = re.compile(r"(?:>|&gt;)\s*\[![a-zA-Z]")
+_NON_PUBLISHABLE_DIRS = frozenset({
+    ".git", ".worktrees", ".github", ".venv", "__pycache__", "node_modules",
+})
 
 
 def _uses_katex_js(raw: bytes) -> bool:
     return (
-        b"renderMathInElement(" in raw
+        bool(_RENDER_MATH_CALL_RE.search(raw))
         or b"katex.min.js" in raw
         or b"katex.js" in raw
         or b"auto-render" in raw
     )
 
 
+def _extract_render_math_calls(raw: bytes) -> list[bytes | None]:
+    """Return balanced argument slices for each renderMathInElement(...) call."""
+    calls: list[bytes | None] = []
+    n = len(raw)
+    for m in _RENDER_MATH_CALL_RE.finditer(raw):
+        i = m.end()
+        start = i
+        depth = 1
+        quote: int | None = None
+        while i < n and depth > 0:
+            ch = raw[i]
+            if quote is not None:
+                if ch == 92:  # backslash escape
+                    i += 2
+                    continue
+                if ch == quote:
+                    quote = None
+            else:
+                if ch in (34, 39, 96):  # ", ', `
+                    quote = ch
+                elif ch == 40:  # (
+                    depth += 1
+                elif ch == 41:  # )
+                    depth -= 1
+                    if depth == 0:
+                        calls.append(raw[start:i])
+                        break
+            i += 1
+        else:
+            calls.append(None)
+    return calls
+
+
 def count_katex_dollar_delimiters(raw: bytes) -> int:
     if not _uses_katex_js(raw):
         return 0
     count = 0
-    for config in _KATEX_CONFIG_RE.findall(raw):
-        for obj in re.findall(rb"\{[^{}]*\}", config):
-            fields = _KATEX_OBJ_RE.fullmatch(obj)
-            if fields and (fields[2], fields[4], fields[5]) == _KATEX_DOLLAR_DELIMITER:
-                count += 1
+    for call_args in _extract_render_math_calls(raw):
+        if call_args is None:
+            continue
+        for config in _KATEX_CONFIG_RE.findall(call_args):
+            for obj in re.findall(rb"\{[^{}]*\}", config):
+                fields = _KATEX_OBJ_RE.fullmatch(obj)
+                if fields and (fields[2], fields[4], fields[5]) == _KATEX_DOLLAR_DELIMITER:
+                    count += 1
     return count
 
 
@@ -788,15 +831,14 @@ def check_katex_bytes(raw: bytes, *, allow_dollar: bool = False) -> list[str]:
     if any(b < 32 and b not in (9, 10, 13) for b in raw):
         errors.append("corrupted control bytes found")
     text = re.sub(rb"(?is)<(?:script|style)\b.*?</(?:script|style)>", b"", raw)
-    text = re.sub(rb"<[^>]*>", b"", text).replace(b"\r\n", b"\n")
+    text = _HTML_TAG_STRIP_RE.sub(b"", text).replace(b"\r\n", b"\n")
     for formula in _FORMULA_RE.findall(text):
         if b"\r" in formula or b"\t" in formula:
             errors.append("CR/TAB in formula: check macro prefixes")
             break
     if _uses_katex_js(raw):
-        calls = raw.count(b"renderMathInElement(")
-        configs = _KATEX_CONFIG_RE.findall(raw)
-        if not calls or len(configs) != calls:
+        calls = _extract_render_math_calls(raw)
+        if not calls:
             errors.append("literal delimiter configuration required")
         else:
             allowed = (
@@ -804,16 +846,24 @@ def check_katex_bytes(raw: bytes, *, allow_dollar: bool = False) -> list[str]:
                 if allow_dollar
                 else _KATEX_BASE_DELIMITERS
             )
-            bad = False
-            for config in configs:
-                for obj in re.findall(rb"\{[^{}]*\}", config):
+            missing_config = False
+            bad_delim = False
+            for call_args in calls:
+                if call_args is None:
+                    missing_config = True
+                    continue
+                configs = _KATEX_CONFIG_RE.findall(call_args)
+                if len(configs) != 1:
+                    missing_config = True
+                    continue
+                for obj in re.findall(rb"\{[^{}]*\}", configs[0]):
                     fields = _KATEX_OBJ_RE.fullmatch(obj)
                     if not fields or (fields[2], fields[4], fields[5]) not in allowed:
-                        bad = True
+                        bad_delim = True
                         break
-                if bad:
-                    break
-            if bad:
+            if missing_config:
+                errors.append("literal delimiter configuration required")
+            if bad_delim:
                 errors.append("invalid JS math delimiters")
     return errors
 
@@ -838,35 +888,64 @@ def private_path_leaks(html: str) -> list[str]:
     return [token for token in _PRIVATE_PATTERNS if token in html]
 
 
-class _AllDescriptionsParser(HTMLParser):
+class _RawMarkdownScanParser(HTMLParser):
+    _CODE_TAGS = frozenset({"pre", "code", "script", "style"})
+    _BLOCK_BREAK_TAGS = frozenset({
+        "p", "div", "section", "article", "main", "header", "footer", "nav",
+        "h1", "h2", "h3", "h4", "h5", "h6", "li", "ul", "ol", "blockquote",
+        "table", "tr", "td", "th", "br", "hr",
+    })
+
     def __init__(self):
-        super().__init__()
+        super().__init__(convert_charrefs=True)
         self.descriptions: list[tuple[str, str]] = []
+        self._code_stack: list[str] = []
+        self._chunks: list[str] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]):
-        if tag != "meta":
-            return
-        d = {k.lower(): (v or "") for k, v in attrs}
-        if d.get("name", "").lower() == "description":
-            self.descriptions.append(("description", d.get("content", "")))
-        if d.get("property", "").lower() == "og:description":
-            self.descriptions.append(("og:description", d.get("content", "")))
+        tag = tag.lower()
+        if tag == "meta":
+            d = {k.lower(): (v or "") for k, v in attrs}
+            if d.get("name", "").lower() == "description":
+                self.descriptions.append(("description", d.get("content", "")))
+            if d.get("property", "").lower() == "og:description":
+                self.descriptions.append(("og:description", d.get("content", "")))
+        if tag in self._CODE_TAGS:
+            self._code_stack.append(tag)
+            self._chunks.append("\n")
+        elif tag in self._BLOCK_BREAK_TAGS and not self._code_stack:
+            self._chunks.append("\n")
+
+    def handle_endtag(self, tag: str):
+        tag = tag.lower()
+        if tag in self._CODE_TAGS and tag in self._code_stack:
+            while self._code_stack:
+                popped = self._code_stack.pop()
+                if popped == tag:
+                    break
+            self._chunks.append("\n")
+        elif tag in self._BLOCK_BREAK_TAGS and not self._code_stack:
+            self._chunks.append("\n")
+
+    def handle_data(self, data: str):
+        if not self._code_stack:
+            self._chunks.append(data)
+
+    @property
+    def visible_text(self) -> str:
+        return "".join(self._chunks)
 
 
 def raw_markdown_leaks(html: str) -> list[str]:
     errors: list[str] = []
-    stripped = re.sub(
-        r"(?is)<(?:pre|code|script|style)\b.*?</(?:pre|code|script|style)>",
-        "",
-        html,
-    )
-    if _RAW_CALLOUT_RE.search(stripped):
-        errors.append("raw callout marker in body")
-    if "![[" in stripped:
-        errors.append("raw Obsidian embed in body")
-    parser = _AllDescriptionsParser()
+    parser = _RawMarkdownScanParser()
     parser.feed(html)
     parser.close()
+    visible = parser.visible_text
+    if _RAW_CALLOUT_RE.search(visible):
+        errors.append("raw callout marker in body")
+    if "![[" in visible:
+        errors.append("raw Obsidian embed in body")
     for field, value in parser.descriptions:
         if _RAW_CALLOUT_RE.search(value):
             errors.append(f"raw callout marker in {field}")
@@ -875,28 +954,138 @@ def raw_markdown_leaks(html: str) -> list[str]:
     return errors
 
 
+class _TocAndIdsParser(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.ids: set[str] = set()
+        self.h2_ids: set[str] = set()
+        self.toc_anchors: list[str] = []
+        self._toc_stack: list[tuple[str, int]] = []
+        self._skip_stack: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]):
+        tag = tag.lower()
+        if tag in ("script", "style"):
+            self._skip_stack.append(tag)
+            return
+        if self._skip_stack:
+            return
+        d = {k.lower(): (v or "") for k, v in attrs}
+        el_id = d.get("id", "")
+        if el_id:
+            self.ids.add(el_id)
+            if tag == "h2":
+                self.h2_ids.add(el_id)
+        if self._toc_stack:
+            top_tag, depth = self._toc_stack[-1]
+            if tag == top_tag:
+                self._toc_stack[-1] = (top_tag, depth + 1)
+            if tag == "a":
+                href = d.get("href", "")
+                if href.startswith("#") and len(href) > 1:
+                    self.toc_anchors.append(href[1:])
+        elif tag in ("nav", "div") and "toc" in d.get("class", "").split():
+            self._toc_stack.append((tag, 1))
+
+    def handle_endtag(self, tag: str):
+        tag = tag.lower()
+        if self._skip_stack:
+            if self._skip_stack[-1] == tag:
+                self._skip_stack.pop()
+            return
+        if self._toc_stack:
+            top_tag, depth = self._toc_stack[-1]
+            if tag == top_tag:
+                if depth == 1:
+                    self._toc_stack.pop()
+                else:
+                    self._toc_stack[-1] = (top_tag, depth - 1)
+
+
 def broken_toc_anchors(html: str) -> list[str]:
-    ids = set(re.findall(r'\bid="([^"]+)"', html))
-    broken: list[str] = []
-    for m in re.finditer(
-        r'<(nav|div)\b[^>]*class="[^"]*\btoc\b[^"]*"[^>]*>(.*?)</\1>',
-        html,
-        re.S | re.I,
-    ):
-        for anchor in re.findall(r'href="#([^"]+)"', m.group(2)):
-            if anchor not in ids:
-                broken.append(anchor)
-    return broken
+    parser = _TocAndIdsParser()
+    parser.feed(html)
+    parser.close()
+    return [anchor for anchor in parser.toc_anchors if anchor not in parser.ids]
+
+
+class _EmDashOutsideReferencesParser(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self._skip_stack: list[str] = []
+        self._ref_container: tuple[str, int] | None = None
+        self._in_ref_heading_section = False
+        self._ref_heading_level = 2
+        self.count = 0
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]):
+        tag = tag.lower()
+        if tag in ("script", "style"):
+            self._skip_stack.append(tag)
+            return
+        if self._skip_stack:
+            return
+        d = {k.lower(): (v or "") for k, v in attrs}
+        if self._ref_container is not None:
+            ctag, depth = self._ref_container
+            if tag == ctag:
+                self._ref_container = (ctag, depth + 1)
+            return
+        if self._in_ref_heading_section:
+            if (
+                tag in ("h1", "h2", "footer")
+                or (tag == "h3" and self._ref_heading_level >= 3)
+                or (tag == "section" and d.get("id") != "references")
+            ):
+                self._in_ref_heading_section = False
+        if d.get("id") == "references":
+            if tag in ("h1", "h2", "h3"):
+                self._in_ref_heading_section = True
+                self._ref_heading_level = int(tag[1])
+            else:
+                self._ref_container = (tag, 1)
+
+    def handle_endtag(self, tag: str):
+        tag = tag.lower()
+        if self._skip_stack:
+            if self._skip_stack[-1] == tag:
+                self._skip_stack.pop()
+            return
+        if self._ref_container is not None:
+            ctag, depth = self._ref_container
+            if tag == ctag:
+                if depth == 1:
+                    self._ref_container = None
+                else:
+                    self._ref_container = (ctag, depth - 1)
+        elif self._in_ref_heading_section and tag in ("section", "main", "article"):
+            self._in_ref_heading_section = False
+
+    def handle_data(self, data: str):
+        if self._skip_stack or self._ref_container is not None or self._in_ref_heading_section:
+            return
+        self.count += data.count("\u2014")
 
 
 def count_emdashes_outside_references(html: str) -> int:
-    body = re.sub(r"(?is)<(?:script|style)\b.*?</(?:script|style)>", "", html)
-    before = re.split(r'id="references"', body, maxsplit=1)[0]
-    return len(re.findall(r"—|&mdash;", before, re.I))
+    parser = _EmDashOutsideReferencesParser()
+    parser.feed(html)
+    parser.close()
+    return parser.count
 
 
 def has_first_principles_heading(html: str) -> bool:
-    return bool(re.search(r'<h2\b[^>]*\bid="first-principles"', html, re.I))
+    parser = _TocAndIdsParser()
+    parser.feed(html)
+    parser.close()
+    return "first-principles" in parser.h2_ids
+
+
+def has_back_to_top(html: str) -> bool:
+    parser = _TocAndIdsParser()
+    parser.feed(html)
+    parser.close()
+    return "backToTop" in parser.ids
 
 
 def check_legacy_set_no_regrowth(observed: set[str], legacy: frozenset[str], label: str) -> list[str]:
@@ -926,7 +1115,7 @@ def check_legacy_counts_no_regrowth(observed: dict[str, int], legacy: dict[str, 
 def _site_html_files() -> list[Path]:
     return sorted(
         p for p in ROOT.rglob("*.html")
-        if not any(part.startswith(".") for part in p.relative_to(ROOT).parts)
+        if not any(part in _NON_PUBLISHABLE_DIRS for part in p.relative_to(ROOT).parts)
     )
 
 
@@ -945,6 +1134,7 @@ class SiteQualityGuardTests(unittest.TestCase):
 
     def test_site_katex_guards_and_control_bytes(self):
         observed_live_dollar: dict[str, int] = {}
+        observed_pinned_snapshot_dollar: dict[str, int] = {}
         for path in _site_html_files():
             rel = str(path.relative_to(ROOT))
             raw = path.read_bytes()
@@ -961,12 +1151,25 @@ class SiteQualityGuardTests(unittest.TestCase):
                     f"unexpected/extra $ delimiter config ({dollar_count} > {allowed_dollar})",
                 )
             m = re.fullmatch(r"reference/([^/]+)/index\.html", rel)
-            if m and not is_snapshot_slug(m.group(1)) and dollar_count:
-                observed_live_dollar[m.group(1)] = dollar_count
+            if m and dollar_count:
+                slug = m.group(1)
+                if not is_snapshot_slug(slug):
+                    observed_live_dollar[slug] = dollar_count
+                elif slug in LEGACY_KATEX_DOLLAR_SNAPSHOTS:
+                    observed_pinned_snapshot_dollar[slug] = dollar_count
         self.assertEqual(
-            observed_live_dollar,
-            LEGACY_KATEX_DOLLAR_LIVE,
-            "update LEGACY_KATEX_DOLLAR_LIVE when legacy pages remove $ delimiters",
+            [],
+            check_legacy_counts_no_regrowth(
+                observed_live_dollar, LEGACY_KATEX_DOLLAR_LIVE, "live KaTeX $ delimiter"
+            ),
+        )
+        self.assertEqual(
+            [],
+            check_legacy_counts_no_regrowth(
+                observed_pinned_snapshot_dollar,
+                LEGACY_KATEX_DOLLAR_SNAPSHOTS,
+                "pinned snapshot KaTeX $ delimiter",
+            ),
         )
 
     def test_reference_toc_anchors_resolve(self):
@@ -985,7 +1188,7 @@ class SiteQualityGuardTests(unittest.TestCase):
             html = path.read_text(encoding="utf-8")
             if not has_first_principles_heading(html):
                 missing_fp.add(slug)
-            if 'id="backToTop"' not in html:
+            if not has_back_to_top(html):
                 missing_btt.add(slug)
         self.assertEqual([], check_legacy_set_no_regrowth(missing_fp, LEGACY_MISSING_FIRST_PRINCIPLES, 'first-principles'))
         self.assertEqual([], check_legacy_set_no_regrowth(missing_btt, LEGACY_MISSING_BACK_TO_TOP, 'backToTop'))
@@ -1007,7 +1210,7 @@ class SiteQualityGuardTests(unittest.TestCase):
             self.assertTrue(private_path_leaks(f"<p>{leak}</p>"), leak)
         self.assertEqual([], private_path_leaks("<p>https://ngpestelos.com/reference/x/</p>"))
 
-        # Callouts & embeds in body vs illustrative code vs meta descriptions
+        # Callouts & embeds in body vs illustrative code (including nested pre/code) vs meta descriptions
         self.assertTrue(raw_markdown_leaks("<p>&gt; [!tldr] summary</p>"))
         self.assertTrue(raw_markdown_leaks("<p>> [!note] summary</p>"))
         self.assertTrue(raw_markdown_leaks("<p>![[secret.png]]</p>"))
@@ -1019,10 +1222,11 @@ class SiteQualityGuardTests(unittest.TestCase):
                 '<meta name="description" content="Example.">'
                 "<p>Example <code>&gt; [!tldr]</code> and <code>![[img]]</code>.</p>"
                 "<pre><code>> [!note]\n![[img.png]]</code></pre>"
+                "<pre><code>foo</code>\n![[example]]</pre>"
             ),
         )
 
-        # KaTeX CRLF, bare CR, TAB, control bytes, single-escaped delimiter, dollar delimiter, CSS-only
+        # KaTeX CRLF, bare CR, TAB (including literal < inequality), control bytes, delimiters, CSS-only
         def katex_page(delims: bytes, formula: bytes = b"$$x=1$$") -> bytes:
             return (
                 b'<script src="katex.js"></script><script>'
@@ -1037,8 +1241,26 @@ class SiteQualityGuardTests(unittest.TestCase):
         self.assertEqual([], check_katex_bytes(b"<p>\tOK\r\n</p>" + katex_page(good_delims, b"$$x\r\n=1$$")))
         self.assertTrue(check_katex_bytes(katex_page(good_delims, b"$$x\r=1$$")))
         self.assertTrue(check_katex_bytes(katex_page(good_delims, b"$$x\t=1$$")))
+        self.assertTrue(check_katex_bytes(b"<p>$$x < y\t+ z$$</p>"))
+        self.assertTrue(check_katex_bytes(b"<p>$$x<y\t+z$$</p>"))
         self.assertTrue(check_katex_bytes(b"<p>\x0c</p>" + katex_page(good_delims)))
         self.assertTrue(check_katex_bytes(katex_page(br"{left: '\(', right: '\)', display: false}")))
+        # Unrelated delimiters object or renamed property must not satisfy renderMathInElement
+        self.assertTrue(
+            check_katex_bytes(
+                b'<script src="katex.js"></script><script>'
+                b'const unused={delimiters:[{left:"$$",right:"$$",display:true}]};'
+                b"renderMathInElement(document.body);</script>"
+            )
+        )
+        self.assertTrue(
+            check_katex_bytes(
+                b'<script src="katex.js"></script><script>'
+                b"renderMathInElement(document.body, {old_delimiters:[{left:'$',right:'$',display:false}]});"
+                b"</script>",
+                allow_dollar=True,
+            )
+        )
         dollar_page = katex_page(b"{left: '$', right: '$', display: false}")
         self.assertTrue(check_katex_bytes(dollar_page, allow_dollar=False))
         self.assertEqual([], check_katex_bytes(dollar_page, allow_dollar=True))
@@ -1047,6 +1269,57 @@ class SiteQualityGuardTests(unittest.TestCase):
         self.assertEqual(1, allowed_katex_dollar_count("reference/agents-20261229/index.html"))
         self.assertEqual(0, allowed_katex_dollar_count("reference/brand-new/index.html"))
         self.assertEqual(0, allowed_katex_dollar_count("reference/brand-new-20261229/index.html"))
+
+        # Publishable dot-prefixed paths like .well-known are included; .git/.worktrees excluded
+        with TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            for rel in (".well-known/page.html", ".git/ignored.html", ".worktrees/ignored.html", "index.html"):
+                p = tmp_root / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("<p>ok</p>", encoding="utf-8")
+            orig_root = globals()["ROOT"]
+            globals()["ROOT"] = tmp_root
+            try:
+                scanned = [str(p.relative_to(tmp_root)) for p in _site_html_files()]
+            finally:
+                globals()["ROOT"] = orig_root
+            self.assertEqual([".well-known/page.html", "index.html"], scanned)
+
+        # TOC anchors (nested divs, single-quoted href, real id vs data-id)
+        self.assertEqual(
+            ["missing"],
+            broken_toc_anchors('<div class="toc"><div>Menu</div><a href="#missing">X</a></div>'),
+        )
+        self.assertEqual(
+            ["missing"],
+            broken_toc_anchors("<nav class='toc'><a href='#missing'>X</a></nav><div data-id='missing'></div>"),
+        )
+        self.assertEqual(
+            [],
+            broken_toc_anchors("<div class='toc'><div>Menu</div><a href='#ok'>X</a></div><h2 id='ok'>OK</h2>"),
+        )
+
+        # Required IDs reject data-id
+        self.assertFalse(has_first_principles_heading('<h2 data-id="first-principles">FP</h2>'))
+        self.assertTrue(has_first_principles_heading('<h2 id="first-principles">FP</h2>'))
+        self.assertFalse(has_back_to_top('<button data-id="backToTop">Top</button>'))
+        self.assertTrue(has_back_to_top('<button id="backToTop">Top</button>'))
+
+        # Em-dash counting skips #references but resumes for subsequent sections (e.g. See Also)
+        self.assertEqual(
+            1,
+            count_emdashes_outside_references(
+                '<h2 id="references">References</h2><ol><li>Author — 2026</li></ol>'
+                '<h2 id="see-also">9. See Also — Related</h2>'
+            ),
+        )
+        self.assertEqual(
+            1,
+            count_emdashes_outside_references(
+                '<section id="references"><ol><li>Author &mdash; 2026</li></ol></section>'
+                '<p>After — prose</p>'
+            ),
+        )
 
         # TOC anchors for both <nav class="toc"> and <div class="toc">
         for tag in ("nav", "div"):
