@@ -756,6 +756,13 @@ _KATEX_OBJ_RE = re.compile(
 _KATEX_CONFIG_RE = re.compile(
     rb"(?<![A-Za-z0-9_$])delimiters\s*:\s*\[((?:\s*\{[^{}]*\}\s*,?)+)\s*\]"
 )
+_KATEX_UNQUOTED_DELIM_KEY_RE = re.compile(rb"(?<![A-Za-z0-9_$])delimiters\s*:")
+_KATEX_QUOTED_DELIM_KEY_RE = re.compile(rb"""['"]delimiters['"]\s*:""")
+_KATEX_SCRIPT_SRC_RE = re.compile(r"(?:katex|auto-render)", re.I)
+_NON_JS_SCRIPT_TYPES = frozenset({
+    "application/ld+json", "application/json", "text/template", "text/html",
+    "math/tex", "text/plain", "importmap", "speculationrules",
+})
 _RENDER_MATH_CALL_RE = re.compile(rb"\brenderMathInElement\s*\(")
 _HTML_TAG_STRIP_RE = re.compile(
     rb"(?is)<!--.*?-->|<!DOCTYPE[^>]*>|</?[a-zA-Z][a-zA-Z0-9:-]*(?:\s+[^<>]*)?/?>"
@@ -768,26 +775,121 @@ _NON_PUBLISHABLE_DIRS = frozenset({
 })
 
 
-def _uses_katex_js(raw: bytes) -> bool:
-    return (
-        bool(_RENDER_MATH_CALL_RE.search(raw))
-        or b"katex.min.js" in raw
-        or b"katex.js" in raw
-        or b"auto-render" in raw
-    )
+class _JsContextParser(HTMLParser):
+    """Collect executable JS blocks (<script> bodies and on* handlers) and KaTeX script srcs."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.has_katex_script_src = False
+        self.js_blocks: list[bytes] = []
+        self._in_js_script = False
+        self._script_parts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]):
+        tag = tag.lower()
+        d = {k.lower(): (v or "") for k, v in attrs}
+        for k, v in d.items():
+            if k.startswith("on") and len(k) > 2 and v.strip():
+                self.js_blocks.append(v.encode("utf-8", errors="surrogateescape"))
+        if tag == "script":
+            src = d.get("src", "")
+            script_type = d.get("type", "").strip().lower().split(";", 1)[0]
+            if src and _KATEX_SCRIPT_SRC_RE.search(src):
+                self.has_katex_script_src = True
+            if not src and script_type not in _NON_JS_SCRIPT_TYPES:
+                self._in_js_script = True
+                self._script_parts = []
+
+    def handle_endtag(self, tag: str):
+        if tag.lower() == "script" and self._in_js_script:
+            code = "".join(self._script_parts)
+            if code.strip():
+                self.js_blocks.append(code.encode("utf-8", errors="surrogateescape"))
+            self._in_js_script = False
+            self._script_parts = []
+
+    def handle_data(self, data: str):
+        if self._in_js_script:
+            self._script_parts.append(data)
 
 
-def _extract_render_math_calls(raw: bytes) -> list[bytes | None]:
-    """Return balanced argument slices for each renderMathInElement(...) call."""
+def _strip_js_comments(js: bytes) -> bytes:
+    """Strip JS // and /* */ comments while preserving quoted string literals."""
+    out = bytearray()
+    i = 0
+    n = len(js)
+    quote: int | None = None
+    while i < n:
+        ch = js[i]
+        if quote is not None:
+            out.append(ch)
+            if ch == 92 and i + 1 < n:  # backslash escape
+                out.append(js[i + 1])
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            i += 1
+        else:
+            if ch in (34, 39, 96):  # ", ', `
+                quote = ch
+                out.append(ch)
+                i += 1
+            elif ch == 47 and i + 1 < n and js[i + 1] == 47:  # //
+                i += 2
+                while i < n and js[i] != 10:
+                    i += 1
+            elif ch == 47 and i + 1 < n and js[i + 1] == 42:  # /*
+                i += 2
+                while i + 1 < n and not (js[i] == 42 and js[i + 1] == 47):
+                    i += 1
+                i = i + 2 if i + 1 < n else n
+                out.append(32)
+            else:
+                out.append(ch)
+                i += 1
+    return bytes(out)
+
+
+def _mask_js_string_contents(js: bytes) -> bytes:
+    """Replace contents of string literals (except key quotes) with spaces for key/spread checks."""
+    out = bytearray()
+    i = 0
+    n = len(js)
+    quote: int | None = None
+    while i < n:
+        ch = js[i]
+        if quote is not None:
+            if ch == 92 and i + 1 < n:
+                out.extend(b"  ")
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+                out.append(ch)
+            else:
+                out.append(32)
+            i += 1
+        else:
+            if ch in (34, 39, 96):
+                quote = ch
+            out.append(ch)
+            i += 1
+    return bytes(out)
+
+
+def _extract_render_math_calls(js: bytes) -> list[bytes | None]:
+    """Return balanced argument slices for each active renderMathInElement(...) call."""
     calls: list[bytes | None] = []
-    n = len(raw)
-    for m in _RENDER_MATH_CALL_RE.finditer(raw):
+    masked_js = _mask_js_string_contents(js)
+    n = len(js)
+    for m in _RENDER_MATH_CALL_RE.finditer(masked_js):
         i = m.end()
         start = i
         depth = 1
         quote: int | None = None
         while i < n and depth > 0:
-            ch = raw[i]
+            ch = js[i]
             if quote is not None:
                 if ch == 92:  # backslash escape
                     i += 2
@@ -802,7 +904,7 @@ def _extract_render_math_calls(raw: bytes) -> list[bytes | None]:
                 elif ch == 41:  # )
                     depth -= 1
                     if depth == 0:
-                        calls.append(raw[start:i])
+                        calls.append(js[start:i])
                         break
             i += 1
         else:
@@ -810,19 +912,61 @@ def _extract_render_math_calls(raw: bytes) -> list[bytes | None]:
     return calls
 
 
-def count_katex_dollar_delimiters(raw: bytes) -> int:
-    if not _uses_katex_js(raw):
-        return 0
-    count = 0
-    for call_args in _extract_render_math_calls(raw):
+def _parse_katex_calls(raw: bytes) -> tuple[bool, list[list[tuple[bytes, bytes, bytes]] | None]]:
+    """Inspect executable JS contexts and parse active renderMathInElement delimiter lists.
+
+    Returns (uses_katex_js, parsed_calls). Each entry in parsed_calls is a list of
+    (left, right, display) tuples when the call has one unambiguous active literal
+    delimiters array, or None when the call configuration is missing/ambiguous/malformed.
+    """
+    parser = _JsContextParser()
+    parser.feed(raw.decode("utf-8", errors="surrogateescape"))
+    parser.close()
+    active_calls: list[bytes | None] = []
+    for block in parser.js_blocks:
+        stripped = _strip_js_comments(block)
+        active_calls.extend(_extract_render_math_calls(stripped))
+    uses_katex = parser.has_katex_script_src or bool(active_calls)
+    parsed: list[list[tuple[bytes, bytes, bytes]] | None] = []
+    for call_args in active_calls:
         if call_args is None:
+            parsed.append(None)
             continue
-        for config in _KATEX_CONFIG_RE.findall(call_args):
-            for obj in re.findall(rb"\{[^{}]*\}", config):
-                fields = _KATEX_OBJ_RE.fullmatch(obj)
-                if fields and (fields[2], fields[4], fields[5]) == _KATEX_DOLLAR_DELIMITER:
-                    count += 1
-    return count
+        masked = _mask_js_string_contents(call_args)
+        if b"..." in masked:
+            parsed.append(None)
+            continue
+        delim_key_count = (
+            len(_KATEX_UNQUOTED_DELIM_KEY_RE.findall(masked))
+            + len(_KATEX_QUOTED_DELIM_KEY_RE.findall(call_args))
+        )
+        configs = _KATEX_CONFIG_RE.findall(call_args)
+        if delim_key_count != 1 or len(configs) != 1:
+            parsed.append(None)
+            continue
+        entries: list[tuple[bytes, bytes, bytes]] = []
+        valid_objs = True
+        for obj in re.findall(rb"\{[^{}]*\}", configs[0]):
+            fields = _KATEX_OBJ_RE.fullmatch(obj)
+            if not fields:
+                valid_objs = False
+                break
+            entries.append((fields[2], fields[4], fields[5]))
+        parsed.append(entries if valid_objs and entries else None)
+    return uses_katex, parsed
+
+
+def count_katex_dollar_delimiters(raw: bytes) -> int:
+    uses_katex, parsed_calls = _parse_katex_calls(raw)
+    if not uses_katex:
+        return 0
+    return sum(
+        1
+        for entries in parsed_calls
+        if entries is not None
+        for item in entries
+        if item == _KATEX_DOLLAR_DELIMITER
+    )
 
 
 def check_katex_bytes(raw: bytes, *, allow_dollar: bool = False) -> list[str]:
@@ -836,9 +980,9 @@ def check_katex_bytes(raw: bytes, *, allow_dollar: bool = False) -> list[str]:
         if b"\r" in formula or b"\t" in formula:
             errors.append("CR/TAB in formula: check macro prefixes")
             break
-    if _uses_katex_js(raw):
-        calls = _extract_render_math_calls(raw)
-        if not calls:
+    uses_katex, parsed_calls = _parse_katex_calls(raw)
+    if uses_katex:
+        if not parsed_calls:
             errors.append("literal delimiter configuration required")
         else:
             allowed = (
@@ -848,19 +992,12 @@ def check_katex_bytes(raw: bytes, *, allow_dollar: bool = False) -> list[str]:
             )
             missing_config = False
             bad_delim = False
-            for call_args in calls:
-                if call_args is None:
+            for entries in parsed_calls:
+                if entries is None:
                     missing_config = True
                     continue
-                configs = _KATEX_CONFIG_RE.findall(call_args)
-                if len(configs) != 1:
-                    missing_config = True
-                    continue
-                for obj in re.findall(rb"\{[^{}]*\}", configs[0]):
-                    fields = _KATEX_OBJ_RE.fullmatch(obj)
-                    if not fields or (fields[2], fields[4], fields[5]) not in allowed:
-                        bad_delim = True
-                        break
+                if any(item not in allowed for item in entries):
+                    bad_delim = True
             if missing_config:
                 errors.append("literal delimiter configuration required")
             if bad_delim:
@@ -1261,6 +1398,26 @@ class SiteQualityGuardTests(unittest.TestCase):
                 allow_dollar=True,
             )
         )
+        # Commented-out or overridden delimiter arrays must fail both check and dollar count
+        commented_delims = (
+            b'<script src="katex.js"></script><script>'
+            b"renderMathInElement(document.body, {/* delimiters:[{left:'$',right:'$',display:false}] */});"
+            b"</script>"
+        )
+        self.assertTrue(check_katex_bytes(commented_delims, allow_dollar=True))
+        self.assertEqual(0, count_katex_dollar_delimiters(commented_delims))
+        overridden_delims = (
+            b'<script src="katex.js"></script><script>'
+            b"renderMathInElement(document.body, {delimiters:[{left:'$',right:'$',display:false}], delimiters: []});"
+            b"</script>"
+        )
+        self.assertTrue(check_katex_bytes(overridden_delims, allow_dollar=True))
+        self.assertEqual(0, count_katex_dollar_delimiters(overridden_delims))
+        # Ordinary prose/code mentioning auto-render or katex.js must not trigger KaTeX JS gate
+        self.assertEqual([], check_katex_bytes(b"<p>We auto-render the preview.</p>"))
+        self.assertEqual([], check_katex_bytes(b"<code>katex.js</code>"))
+        # Actual unconfigured KaTeX script still fails
+        self.assertTrue(check_katex_bytes(b'<script src="https://cdn.example/katex.min.js"></script>'))
         dollar_page = katex_page(b"{left: '$', right: '$', display: false}")
         self.assertTrue(check_katex_bytes(dollar_page, allow_dollar=False))
         self.assertEqual([], check_katex_bytes(dollar_page, allow_dollar=True))
