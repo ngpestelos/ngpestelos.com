@@ -750,9 +750,24 @@ _KATEX_BASE_DELIMITERS = {
 }
 _KATEX_DOLLAR_DELIMITER = ("$", "$", False)
 _KATEX_SCRIPT_SRC_RE = re.compile(r"(?:katex|auto-render)", re.I)
-_NON_JS_SCRIPT_TYPES = frozenset({
-    "application/ld+json", "application/json", "text/template", "text/html",
-    "math/tex", "text/plain", "importmap", "speculationrules",
+_CLASSIC_JS_SCRIPT_TYPES = frozenset({
+    "",
+    "text/javascript",
+    "application/javascript",
+    "text/ecmascript",
+    "application/ecmascript",
+    "text/javascript1.0",
+    "text/javascript1.1",
+    "text/javascript1.2",
+    "text/javascript1.3",
+    "text/javascript1.4",
+    "text/javascript1.5",
+    "text/jscript",
+    "text/livescript",
+    "text/x-ecmascript",
+    "text/x-javascript",
+    "application/x-ecmascript",
+    "application/x-javascript",
 })
 _HTML_TAG_STRIP_RE = re.compile(
     rb"(?is)<!--.*?-->|<!DOCTYPE[^>]*>|</?[a-zA-Z][a-zA-Z0-9:-]*(?:\s+[^<>]*)?/?>"
@@ -778,7 +793,7 @@ const isValidEntry = (d) => (
 const out = batches.map((blocks) => {
   const calls = [];
   let hadError = false;
-  for (const code of blocks) {
+  for (const [kind, code] of blocks) {
     const listeners = [];
     const body = {};
     const noop = () => {};
@@ -830,10 +845,22 @@ const out = batches.map((blocks) => {
       console: { log: noop, warn: noop, error: noop },
       renderMathInElement: record,
     };
+    Object.defineProperty(sandbox, '__katexFire', {
+      value: () => {
+        for (const cb of listeners) cb();
+        if (typeof win.onload === 'function') win.onload();
+      },
+      writable: false,
+      configurable: false,
+      enumerable: false,
+    });
+    const ctx = vm.createContext(sandbox);
+    const source = kind === 'handler'
+      ? `(function(event){\n${code}\n}).call(document.body, {});`
+      : code;
     try {
-      vm.runInNewContext(code, sandbox, { timeout: 100 });
-      for (const cb of listeners) cb();
-      if (typeof win.onload === 'function') win.onload();
+      vm.runInContext(source, ctx, { timeout: 100 });
+      vm.runInContext('__katexFire();', ctx, { timeout: 100 });
     } catch (_err) {
       hadError = true;
     }
@@ -842,7 +869,7 @@ const out = batches.map((blocks) => {
 });
 process.stdout.write(JSON.stringify(out));
 """
-_KATEX_JS_CACHE: dict[tuple[str, ...], tuple[list[list[tuple[str, str, bool]] | None], bool]] = {}
+_KATEX_JS_CACHE: dict[tuple[tuple[str, str], ...], tuple[list[list[tuple[str, str, bool]] | None], bool]] = {}
 
 
 class _JsContextParser(HTMLParser):
@@ -851,7 +878,7 @@ class _JsContextParser(HTMLParser):
     def __init__(self):
         super().__init__(convert_charrefs=True)
         self.has_katex_script_src = False
-        self.katex_js_blocks: list[str] = []
+        self.katex_js_blocks: list[tuple[str, str]] = []
         self._in_js_script = False
         self._script_parts: list[str] = []
 
@@ -860,13 +887,13 @@ class _JsContextParser(HTMLParser):
         d = {k.lower(): (v or "") for k, v in attrs}
         for k, v in d.items():
             if k.startswith("on") and len(k) > 2 and "renderMathInElement" in v:
-                self.katex_js_blocks.append(v)
+                self.katex_js_blocks.append(("handler", v))
         if tag == "script":
             src = d.get("src", "")
             script_type = d.get("type", "").strip().lower().split(";", 1)[0]
             if src and _KATEX_SCRIPT_SRC_RE.search(src):
                 self.has_katex_script_src = True
-            if not src and script_type not in _NON_JS_SCRIPT_TYPES:
+            if "src" not in d and script_type in _CLASSIC_JS_SCRIPT_TYPES:
                 self._in_js_script = True
                 self._script_parts = []
 
@@ -874,7 +901,7 @@ class _JsContextParser(HTMLParser):
         if tag.lower() == "script" and self._in_js_script:
             code = "".join(self._script_parts)
             if "renderMathInElement" in code:
-                self.katex_js_blocks.append(code)
+                self.katex_js_blocks.append(("script", code))
             self._in_js_script = False
             self._script_parts = []
 
@@ -883,14 +910,14 @@ class _JsContextParser(HTMLParser):
             self._script_parts.append(data)
 
 
-def _extract_katex_context(raw: bytes) -> tuple[bool, tuple[str, ...]]:
+def _extract_katex_context(raw: bytes) -> tuple[bool, tuple[tuple[str, str], ...]]:
     parser = _JsContextParser()
     parser.feed(raw.decode("utf-8", errors="surrogateescape"))
     parser.close()
     return parser.has_katex_script_src, tuple(parser.katex_js_blocks)
 
 
-def _eval_katex_js_batch(batches: list[tuple[str, ...]]) -> None:
+def _eval_katex_js_batch(batches: list[tuple[tuple[str, str], ...]]) -> None:
     """Evaluate uncached JS block tuples in one isolated node:vm process."""
     missing = list(dict.fromkeys(b for b in batches if b and b not in _KATEX_JS_CACHE))
     if not missing:
@@ -898,7 +925,7 @@ def _eval_katex_js_batch(batches: list[tuple[str, ...]]) -> None:
     try:
         proc = subprocess.run(
             ["node", "-e", _KATEX_NODE_SCRIPT],
-            input=json.dumps([list(b) for b in missing]),
+            input=json.dumps([[list(item) for item in b] for b in missing]),
             capture_output=True,
             text=True,
             check=True,
@@ -919,13 +946,15 @@ def _eval_katex_js_batch(batches: list[tuple[str, ...]]) -> None:
 def _parse_katex_calls(raw: bytes) -> tuple[bool, list[list[tuple[str, str, bool]] | None]]:
     """Parse active renderMathInElement delimiter lists via Node's V8 (node:vm).
 
-    Supported grammar: executable <script> bodies (without src, non-JSON/template)
-    and on* event handler attributes referencing renderMathInElement, evaluated in
-    an isolated node:vm sandbox (100ms timeout) firing DOMContentLoaded/load and
-    window.onload. Each call must pass an object with own property `delimiters`
-    containing a non-empty dense array of 3-key {left, right, display} objects.
-    Syntax errors, runtime errors, sparse/empty arrays, nested options, or invalid
-    types fail closed (None entry, dollar count 0).
+    Supported grammar: executable classic <script> bodies (absent src attribute
+    and empty or classic JavaScript MIME type) and on* event handler attributes
+    (evaluated as function bodies) referencing renderMathInElement, executed in
+    an isolated node:vm context with 100ms timeout on both top-level execution
+    and DOMContentLoaded/load/window.onload callbacks. Each call must pass an
+    object with own property `delimiters` containing a non-empty dense array of
+    3-key {left, right, display} objects. Syntax errors, runtime errors,
+    timeouts, sparse/empty arrays, nested options, or invalid types fail closed
+    (None entry, dollar count 0 for the page).
     Non-goals: dynamic DOM-dependent control flow, click/scroll handlers, and
     runtime-fetched configs are out of scope.
     """
@@ -943,12 +972,11 @@ def _parse_katex_calls(raw: bytes) -> tuple[bool, list[list[tuple[str, str, bool
 
 def count_katex_dollar_delimiters(raw: bytes) -> int:
     uses_katex, parsed_calls = _parse_katex_calls(raw)
-    if not uses_katex:
+    if not uses_katex or not parsed_calls or any(entries is None for entries in parsed_calls):
         return 0
     return sum(
         1
         for entries in parsed_calls
-        if entries is not None
         for item in entries
         if item == _KATEX_DOLLAR_DELIMITER
     )
@@ -1423,6 +1451,40 @@ class SiteQualityGuardTests(unittest.TestCase):
         # Commented or string-literal renderMathInElement on a non-KaTeX page stays clean
         self.assertEqual([], check_katex_bytes(b'<script>// renderMathInElement(document.body)</script>'))
         self.assertEqual([], check_katex_bytes(b'<script>const s = "renderMathInElement(document.body)";</script>'))
+        # Inactive script bodies (custom type or present empty src) cannot satisfy KaTeX config
+        for inactive in (
+            b'<script src="katex.js"></script><script type="text/x-template">'
+            b"renderMathInElement(document.body, {delimiters:[{left:'$',right:'$',display:false}]});</script>",
+            b'<script src="katex.js"></script><script src="">'
+            b"renderMathInElement(document.body, {delimiters:[{left:'$',right:'$',display:false}]});</script>",
+        ):
+            self.assertTrue(check_katex_bytes(inactive, allow_dollar=True))
+            self.assertEqual(0, count_katex_dollar_delimiters(inactive))
+        # Event handler function bodies accept `return`, while failed pages return dollar count 0
+        handler_return = (
+            b'<script src="katex.js" onload="return renderMathInElement(document.body, '
+            b"{delimiters:[{left:'$',right:'$',display:false}]});\"></script>"
+        )
+        self.assertEqual([], check_katex_bytes(handler_return, allow_dollar=True))
+        self.assertEqual(1, count_katex_dollar_delimiters(handler_return))
+        for partial_fail in (
+            b'<script src="katex.js" onload="renderMathInElement(document.body, '
+            b"{delimiters:[{left:'$',right:'$',display:false}]}); throw Error();\"></script>",
+            b'<script src="katex.js"></script>'
+            b"<script>renderMathInElement(document.body, {delimiters:[{left:'$',right:'$',display:false}]});</script>"
+            b"<script>renderMathInElement(document.body, {delimiters:[]});</script>",
+        ):
+            self.assertTrue(check_katex_bytes(partial_fail, allow_dollar=True))
+            self.assertEqual(0, count_katex_dollar_delimiters(partial_fail))
+        # Load callbacks run under the 100ms timeout and fail closed on stall
+        for slow_cb in (
+            b'<script src="katex.js"></script><script>window.onload = () => { const end = Date.now()+300; '
+            b"while(Date.now()<end){} renderMathInElement(document.body,{delimiters:[{left:'$',right:'$',display:false}]}); };</script>",
+            b'<script src="katex.js"></script><script>window.addEventListener("load", () => { const end = Date.now()+300; '
+            b"while(Date.now()<end){} renderMathInElement(document.body,{delimiters:[{left:'$',right:'$',display:false}]}); });</script>",
+        ):
+            self.assertTrue(check_katex_bytes(slow_cb, allow_dollar=True))
+            self.assertEqual(0, count_katex_dollar_delimiters(slow_cb))
         # Ordinary prose/code mentioning auto-render or katex.js must not trigger KaTeX JS gate
         self.assertEqual([], check_katex_bytes(b"<p>We auto-render the preview.</p>"))
         self.assertEqual([], check_katex_bytes(b"<code>katex.js</code>"))
